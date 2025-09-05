@@ -1,0 +1,9 @@
+{
+    "name": "node-sass-prebuilt",
+    "version": "1.0.0",
+    "description": "node-sass without the building issues -> uses prebuilt sassc cli",
+    "license": "MIT",
+    "main": "index.js",
+    "engines": { "node": ">=16" }
+  }
+  
