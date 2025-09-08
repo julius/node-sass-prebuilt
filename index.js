@@ -37,11 +37,10 @@ async function ensureSourcesContent(mapBuf, baseDir, includePaths = []) {
   try {
     const map = JSON.parse(String(mapBuf));
     if (Array.isArray(map.sourcesContent) && map.sourcesContent.length === map.sources?.length) {
-      return Buffer.from(JSON.stringify(map)); // already has contents
+      return Buffer.from(JSON.stringify(map));
     }
     const out = { ...map };
     out.sourcesContent = await Promise.all((map.sources || []).map(async (src) => {
-      // Try absolute, relative to baseDir, then includePaths
       const tryPaths = [];
       if (path.isAbsolute(src)) tryPaths.push(src);
       if (baseDir) tryPaths.push(path.resolve(baseDir, src));
@@ -49,11 +48,11 @@ async function ensureSourcesContent(mapBuf, baseDir, includePaths = []) {
       for (const p of tryPaths) {
         try { return await fsp.readFile(p, 'utf8'); } catch {}
       }
-      return null; // best effort
+      return null;
     }));
     return Buffer.from(JSON.stringify(out));
   } catch {
-    return mapBuf; // don’t fail the build because of map surgery
+    return mapBuf; // best-effort only
   }
 }
 
@@ -103,44 +102,44 @@ function render(options, cb) {
     const usingStdin = !file;
     if (usingStdin) {
       args.push('-s'); // read from stdin
-      if (indentedSyntax) args.push('-a'); // treat stdin as .sass when requested
+      if (indentedSyntax) args.push('-a'); // .sass syntax
     }
 
     const wantSourceMap = !!sourceMap || typeof sourceMap === 'string';
-    const wantInline = !!sourceMapEmbed && !omitSourceMapUrl; // inline only makes sense if we keep the comment
+    const wantInline = !!sourceMapEmbed && !omitSourceMapUrl;
 
-    // Where should CSS land (sassc *requires* an output filename when -m is used)
-    // When outFile ends with .map, strip that for the CSS path.
+    // sassc requires a filename when -m is used; compile into a unique work dir
+    // so concurrent renders never share on-disk targets.
+    const workDir = wantSourceMap
+      ? await fsp.mkdtemp(path.join(os.tmpdir(), 'sassc-run-'))
+      : null;
+    // If -m is not used, we can stream via stdout.
     const tmpDir = wantSourceMap && !outFile ? await fsp.mkdtemp(path.join(os.tmpdir(), 'sassc-')) : null;
     const defaultCssPath = tmpDir ? path.join(tmpDir, 'out.css') : null;
 
-    let cssPath = outFile
-      ? (outFile.endsWith('.map') ? outFile.slice(0, -4) : outFile)
-      : (defaultCssPath || null);
-
-    // If user didn’t give any path and we’re not generating a map, sassc can write to stdout.
-    // In that case, we won’t pass an OUTPUT filename and will read from stdout instead.
-    const mustWriteFile = wantSourceMap;
-
-    if (wantSourceMap) {
-      // Be compatible with sassc variants that treat -m as a boolean (no value).
-      // We’ll manage the comment (omit/inline) in JS.
-      args.push('-m');
-    }
+    // Caller-visible names (for comment + map.file), but we never write there.
+    const targetCssName = outFile
+      ? (outFile.endsWith('.map') ? path.basename(outFile.slice(0, -4)) : path.basename(outFile))
+      : 'out.css';
+    const targetMapName = (typeof sourceMap === 'string')
+      ? path.basename(sourceMap)
+      : `${targetCssName}.map`;
 
     const start = Date.now();
 
     let cssBuf = null;
     let mapBuf = null;
 
-    if (mustWriteFile) {
-      if (!cssPath) {
-        cssPath = path.join(await fsp.mkdtemp(path.join(os.tmpdir(), 'sassc-')), 'out.css');
-      }
+    if (wantSourceMap) {
+      args.push('-m');
+
+      // Real file path used only inside unique workDir
+      const cssPath = path.join(workDir || os.tmpdir(), 'out.css');
 
       const fullArgs = file ? args.concat([file, cssPath]) : args.concat([cssPath]);
       //console.log(exe, fullArgs.join(" "));
       const child = spawn(exe, fullArgs, { stdio: ['pipe', 'inherit', 'pipe'] });
+      if (!usingStdin) child.stdin.end();
 
       const stdinBuf = usingStdin ? Buffer.from(data || '', 'utf8') : null;
       let stderr = '';
@@ -150,24 +149,44 @@ function render(options, cb) {
         child.on('close', async code => {
           try {
             if (code !== 0) return reject(new Error(stderr || `sassc exit ${code}`));
+
+            // Read CSS and external map from the isolated workDir
             let cssText = await fsp.readFile(cssPath, 'utf8');
 
-            if (wantSourceMap) {
-              // External map: read <cssPath>.map (sassc writes here)
-              const actualMapPath = cssPath + '.map';
-              try { mapBuf = await fsp.readFile(actualMapPath); } catch (e) {
-                throw new Error(`Expected sourcemap at ${actualMapPath} but couldn’t read it: ${e.message}`);
-              }
-              // If we’re going to inline it or omit the link, strip the original comment now.
-              if (omitSourceMapUrl || wantInline) {
-                cssText = stripSourceMappingURL(cssText);
-              }
+            const actualMapPath = cssPath + '.map';
+            try { mapBuf = await fsp.readFile(actualMapPath); } catch (e) {
+              return reject(new Error(`Expected sourcemap at ${actualMapPath} but couldn’t read it: ${e.message}`));
+            }
+
+            // If we’re going to inline or omit the link, strip original comment now.
+            if (omitSourceMapUrl || wantInline) {
+              cssText = stripSourceMappingURL(cssText);
+            } else {
+              // Keep external comment, but point it to the *target* file name
+              const stripped = stripSourceMappingURL(cssText);
+              cssText = `${stripped}\n/*# sourceMappingURL=${targetMapName} */\n`;
+            }
+
+            // Optionally tweak map.file and sourceRoot; add sourcesContent if requested
+            try {
+              const m = JSON.parse(String(mapBuf));
+              m.file = targetCssName;
+              if (sourceMapRoot) m.sourceRoot = sourceMapRoot;
+              mapBuf = Buffer.from(JSON.stringify(m));
+            } catch {}
+
+            if (sourceMapContents) {
+              const baseDir = file ? path.dirname(file) : process.cwd();
+              mapBuf = await ensureSourcesContent(mapBuf, baseDir, includePaths);
             }
 
             cssBuf = Buffer.from(cssText, 'utf8');
             resolve();
-          } catch (e) { reject(e); }
-          finally {
+          } catch (e) {
+            reject(e);
+          } finally {
+            // Cleanup
+            if (workDir) { try { await fsp.rm(workDir, { recursive: true, force: true }); } catch {} }
             if (tmpDir) { try { await fsp.rm(tmpDir, { recursive: true, force: true }); } catch {} }
           }
         });
@@ -181,6 +200,7 @@ function render(options, cb) {
       const fullArgs = file ? args.concat([file]) : args.slice(); // stdout
       //console.log(exe, fullArgs.join(" "));
       const child = spawn(exe, fullArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+      if (!usingStdin) child.stdin.end();
 
       const stdinBuf = usingStdin ? Buffer.from(data || '', 'utf8') : null;
       let out = Buffer.alloc(0), err = '';
@@ -195,26 +215,15 @@ function render(options, cb) {
       cssBuf = await done;
     }
 
-    // Post-process map for sourceMapContents/sourceMapRoot and compute stats.includedFiles
+    // Compute stats.includedFiles using the (possibly tweaked) map, else fallback
     let includedFiles = [];
     if (mapBuf) {
-      if (sourceMapRoot) {
-        try {
-          const m = JSON.parse(String(mapBuf));
-          m.sourceRoot = sourceMapRoot;
-          mapBuf = Buffer.from(JSON.stringify(m));
-        } catch {}
-      }
-      if (sourceMapContents) {
-        const baseDir = file ? path.dirname(file) : process.cwd();
-        mapBuf = await ensureSourcesContent(mapBuf, baseDir, includePaths);
-      }
       includedFiles = normalizeIncludedFilesFromMap(mapBuf, file ? path.dirname(file) : null);
     } else if (file) {
       includedFiles = [file];
     }
 
-    // If caller asked to embed, append a data: URL comment now (after we’ve possibly tweaked the map).
+    // If caller asked to embed, append a data: URL comment now (after tweaks)
     if (wantSourceMap && wantInline && mapBuf && !omitSourceMapUrl) {
       const b64 = mapBuf.toString('base64');
       const comment = `\n/*# sourceMappingURL=data:application/json;charset=utf-8;base64,${b64} */\n`;
